@@ -1,0 +1,40 @@
+name: Mac app
+on: [push, workflow_dispatch]
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: decoders
+        with: { path: decoders, key: "decoders-${{ hashFiles('app/decoders.sh') }}" }
+      - if: steps.decoders.outputs.cache-hit != 'true'
+        run: bash app/decoders.sh decoders
+      - name: Build
+        run: |
+          A="Mana Fountain.app"; mkdir -p "$A/Contents/"{MacOS,Resources,Helpers}
+          for a in arm64 x86_64; do swiftc -O -swift-version 5 -target $a-apple-macos11.0 app/main.swift -o "bin-$a"; done
+          lipo -create bin-arm64 bin-x86_64 -output "$A/Contents/MacOS/ManaFountain"
+          cp app/Info.plist "$A/Contents/"; cp app/icon.icns decoders/LICENSES.txt "$A/Contents/Resources/"; cp "dist/Mana Fountain.html" "$A/Contents/Resources/player.html"
+          cp decoders/ffmpeg decoders/ffprobe "$A/Contents/Helpers/"
+          codesign --force -s - "$A/Contents/Helpers/ffmpeg" "$A/Contents/Helpers/ffprobe"; codesign --force -s - "$A"; codesign --verify --deep --strict -v "$A"
+          ditto -c -k --keepParent "$A" "Mana Fountain Mac.zip"; du -sh "$A" *.zip
+      - uses: actions/upload-artifact@v4
+        with: { name: mana-fountain-mac, path: "Mana Fountain Mac.zip", retention-days: 7 }
+      - name: Play every format in the real app
+        run: |
+          which ffmpeg >/dev/null || brew install -q ffmpeg
+          T=/tmp/formats; mkdir -p $T; python3 app/samples.py $T
+          for e in mp3 m4a aac flac wav aiff caf au ogg opus wma wv tta ac3 eac3 mp2 mka w64 voc spdif.dts; do
+            c=""; case $e in opus|caf) c="-ar 48000";; ogg) c="-c:a libvorbis";; *.dts) c="-c:a dca -strict -2 -ac 2 -ar 48000 -f dts";; esac
+            ffmpeg -v error -y -f lavfi -i "sine=440:d=4" -ac 2 -ar 44100 $c "$T/tone.$e" || echo "no encoder for $e"
+          done
+          (MANA_SELFTEST=$T "./Mana Fountain.app/Contents/MacOS/ManaFountain" > /tmp/app.log 2>&1) & p=$!
+          for i in $(seq 200); do kill -0 $p 2>/dev/null || break; sleep 1; done; kill $p 2>/dev/null || true
+          cat /tmp/app.log | tail -20; cat /tmp/mana-report.json
+          python3 -c "import json;t=open('/tmp/mana-report.json').read();o=json.loads(t[:t.rindex('window')])['out'];b=[x['file'] for x in o if not x['ok']];assert o and not b,b"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: test-report, path: "/tmp/mana-*", retention-days: 7, if-no-files-found: ignore }

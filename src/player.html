@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mana Fountain</title>
+<link rel="icon" href="data:,">
+<style>
+@font-face { font-family: Mana; src: url(/*FONT*/); }
+html, body { margin: 0; min-height: 100%; background: #070b14; }
+body.drop { background: #14303a; }
+#app { position: relative; margin: 0 auto; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+#ui { position: absolute; left: 0; top: 0; width: 275px; transform-origin: 0 0; font: 10px/11px Mana, monospace; -webkit-user-select: none; user-select: none; }
+.win { position: absolute; left: 0; width: 275px; }
+.hit { position: absolute; margin: 0; padding: 0; border: 0; background: none; touch-action: none; }
+.hit:focus { outline: none; }
+.hit:focus-visible, #menu button:focus-visible { outline: 1px solid #e5eef1; }
+#menu { position: absolute; z-index: 9; background: #0e1420; border: 1px solid #3f5488; padding: 2px; }
+#menu button { display: block; width: 100%; border: 0; padding: 2px 6px; background: none; color: #c9d6e1; font: inherit; text-align: left; white-space: nowrap; }
+#menu button:hover, #menu button:focus { background: #2b3c67; color: #fcfefd; outline: none; }
+</style>
+</head>
+<body>
+<div id="app"><canvas id="cv" aria-hidden="true"></canvas><div id="ui"></div></div>
+<input id="files" type="file" multiple hidden accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.aif,.aiff,.ogg,.opus">
+<input id="folder" type="file" webkitdirectory multiple hidden>
+<script>
+'use strict';
+const ART = /*ART*/, GLYPHS = /*GLYPHS*/;
+const ROWS = ['ABCDEFGHIJKLMNOPQRSTUVWXYZ"@   ', "0123456789\0.:()-'!_+\\/[]^&%,=$#", '\0\0\0?* '];
+const $ = id => document.getElementById(id), clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const cv = $('cv'), g = cv.getContext('2d'), ui = $('ui'), app = $('app'), img = {};
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+/* ---------- Mac app bridge (absent in a browser) ---------- */
+const APP = location.protocol === 'mana:', say = o => window.webkit.messageHandlers.mana.postMessage(o);
+const pick = k => APP ? say({ open: k }) : $(k).click();
+const NATIVE = /\.(mp3|m4a|aac|wav|flac|aiff?)$/i; // WebKit plays these itself; the app decodes everything else
+
+/* ---------- State ---------- */
+const FREQ = [60, 170, 310, 600, 1000, 3000, 6000, 12000, 14000, 16000];
+const S = { vol: .8, shuffle: false, repeat: 0, eqOn: true, pre: 0, eq: Array(10).fill(0), showEq: true, showPl: true, scope: false, left: false, z: 2, ph: 200 };
+try { Object.assign(S, JSON.parse(localStorage.getItem('mana-fountain') || '{}')); } catch {}
+const save = () => { try { localStorage.setItem('mana-fountain', JSON.stringify(S)); } catch {} };
+let list = [], cur = null, sel = new Set(), anchor = 0, scroll = 0, plH = 232, past = [], seekDrag = null, stopped = true;
+
+/* ---------- Audio ---------- */
+const audio = new Audio(); audio.preload = 'auto';
+let ctx, preamp, bands, analyser, volume, wave, freq;
+function initAudio() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    preamp = ctx.createGain(); volume = ctx.createGain(); analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048; analyser.smoothingTimeConstant = .6;
+    wave = new Uint8Array(analyser.fftSize); freq = new Uint8Array(analyser.frequencyBinCount);
+    bands = FREQ.map((f, i) => { const b = ctx.createBiquadFilter(); b.type = i === 0 ? 'lowshelf' : i === 9 ? 'highshelf' : 'peaking'; b.frequency.value = f; b.Q.value = 1.1; return b; });
+    [ctx.createMediaElementSource(audio), preamp, ...bands, analyser, volume, ctx.destination].reduce((a, b) => (a.connect(b), b));
+    applyAudio();
+  }
+  if (ctx.state !== 'running') ctx.resume();
+}
+function applyAudio() {
+  save(); if (!ctx) return;
+  const t = ctx.currentTime, set = (p, v) => p.setTargetAtTime(v, t, .02);
+  set(volume.gain, S.vol * S.vol); set(preamp.gain, S.eqOn ? 10 ** (S.pre / 20) : 1);
+  bands.forEach((b, i) => set(b.gain, S.eqOn ? S.eq[i] : 0));
+}
+async function playTrack(t, remember = true) {
+  if (!t) return;
+  if (remember && cur && cur !== t) past.push(cur);
+  initAudio(); cur = t; seekDrag = null; stopped = false; reveal(list.indexOf(t)); announce();
+  let url; const old = audio.src, turn = ++turns;
+  if (t.file) url = URL.createObjectURL(t.file);
+  else {
+    audio.pause(); audio.removeAttribute('src'); audio.load(); t.pcm ??= !NATIVE.test(t.ext);
+    try { const r = await fetch(`/file/${t.id}${t.pcm ? '/pcm' : ''}`); if (!r.ok) throw 0; url = URL.createObjectURL(await r.blob()); }
+    catch { if (turn === turns) failed(t); return; }
+    if (turn !== turns || stopped || cur !== t) return URL.revokeObjectURL(url);
+  }
+  audio.src = url; if (old.startsWith('blob:')) URL.revokeObjectURL(old);
+  audio.play().catch(() => {});
+}
+let turns = 0;
+const loaded = () => audio.hasAttribute('src');
+function failed(t) { if (!t.file && !t.pcm) { t.pcm = true; return playTrack(t, false); } t.bad = true; next(true); }
+function announce() {
+  document.title = cur ? cur.name + ' · Mana Fountain' : 'Mana Fountain';
+  if (cur && 'mediaSession' in navigator && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: cur.title || cur.name, artist: cur.artist || '' });
+}
+function play() {
+  if (!list.length) return pick('files');
+  if (!cur || !loaded()) return playTrack(cur || list[[...sel][0] ?? 0]);
+  if (!audio.paused) audio.currentTime = 0;
+  initAudio(); stopped = false; audio.play().catch(() => {});
+}
+const pause = () => { if (!cur || stopped || !loaded()) return; if (audio.paused) { initAudio(); audio.play().catch(() => {}); } else audio.pause(); };
+const toggle = () => cur && !stopped ? pause() : play();
+function stop() { audio.pause(); if (cur) audio.currentTime = 0; stopped = true; }
+function next(auto) {
+  const ok = list.filter(t => !t.bad);
+  if (!ok.length) return stop();
+  if (auto && S.repeat === 2 && cur && !cur.bad) return playTrack(cur);
+  if (S.shuffle) {
+    let left = ok.filter(t => t !== cur && !past.includes(t));
+    if (!left.length) { if (auto && !S.repeat) { past = []; return stop(); } past = []; left = ok.filter(t => t !== cur); }
+    return playTrack(left[Math.floor(Math.random() * left.length)] || ok[0]);
+  }
+  const at = list.indexOf(cur), after = list.slice(at + 1).find(t => !t.bad);
+  if (after) return playTrack(after);
+  if (auto && !S.repeat) return stop();
+  playTrack(ok[0]);
+}
+function prev() {
+  if (S.shuffle) { let t; while ((t = past.pop())) if (list.includes(t)) return playTrack(t, false); }
+  const ok = list.filter(t => !t.bad); if (!ok.length) return;
+  playTrack(ok[(ok.indexOf(cur) - 1 + ok.length) % ok.length], false);
+}
+audio.addEventListener('ended', () => next(true));
+audio.addEventListener('error', () => { if (cur && loaded()) failed(cur); });
+audio.addEventListener('durationchange', () => { if (cur && isFinite(audio.duration)) cur.dur = audio.duration; });
+if ('mediaSession' in navigator) for (const [a, f] of Object.entries({ play: toggle, pause, stop, nexttrack: () => next(), previoustrack: prev, seekto: e => { audio.currentTime = e.seekTime; } })) try { navigator.mediaSession.setActionHandler(a, f); } catch {}
+
+/* ---------- Files and tags ---------- */
+const AUDIO = /\.(mp3|m4a|m4b|aac|wav|flac|aiff?|ogg|oga|opus|caf|weba)$/i;
+async function add(files, start) {
+  const fresh = [...files].filter(f => !f.name.startsWith('.') && (AUDIO.test(f.name) || f.type.startsWith('audio/')))
+    .map(file => ({ file, name: file.name.replace(/\.[^.]+$/, '').normalize('NFC') }));
+  if (!fresh.length) return;
+  list.push(...fresh); if (start && (!cur || stopped)) playTrack(fresh[0]);
+  for (const t of fresh) { try { await readTags(t); } catch {} if (t.title) t.name = (t.artist ? t.artist + ' - ' : '') + t.title; if (t === cur) announce(); if (!t.dur) await probe(t); }
+}
+const probe = t => new Promise(done => {
+  const a = new Audio(), u = URL.createObjectURL(t.file), end = () => { clearTimeout(id); if (isFinite(a.duration)) t.dur = a.duration; a.removeAttribute('src'); URL.revokeObjectURL(u); done(); }, id = setTimeout(end, 4000);
+  a.preload = 'metadata'; a.onloadedmetadata = a.onerror = end; a.src = u;
+});
+async function readTags(t) {
+  const read = async (a, n) => new Uint8Array(await t.file.slice(a, a + n).arrayBuffer());
+  let b = await read(0, 262144), at = 0; const id = (o, n = 4) => String.fromCharCode(...b.subarray(o, o + n));
+  const syn = o => b[o] << 21 | b[o + 1] << 14 | b[o + 2] << 7 | b[o + 3], u32 = o => (b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3]) >>> 0, le = o => (b[o] | b[o + 1] << 8 | b[o + 2] << 16 | b[o + 3] << 24) >>> 0;
+  if (id(0) === 'RIFF') { t.rate = le(24); return; }
+  if (id(0) === 'fLaC') {
+    t.rate = b[18] << 12 | b[19] << 4 | b[20] >> 4;
+    for (let o = 4; o + 4 < b.length;) {
+      const kind = b[o] & 127, n = b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3];
+      if (kind === 4) { let p = o + 8 + le(o + 4), k = le(p); p += 4; while (k-- && p < b.length) { const m = le(p), s = new TextDecoder().decode(b.subarray(p + 4, p + 4 + m)), e = s.indexOf('='), key = s.slice(0, e).toUpperCase(); if (key === 'TITLE') t.title = s.slice(e + 1); if (key === 'ARTIST') t.artist = s.slice(e + 1); p += 4 + m; } }
+      if (b[o] & 128) break; o += 4 + n;
+    }
+    return;
+  }
+  if (id(0, 3) === 'ID3') {
+    const v = b[3], end = 10 + syn(6);
+    for (let o = 10; v >= 3 && o + 10 < Math.min(end, b.length) && b[o];) {
+      const n = v === 4 ? syn(o + 4) : u32(o + 4), k = id(o);
+      if (k === 'TIT2' || k === 'TPE1') { const s = new TextDecoder(['windows-1252', 'utf-16', 'utf-16be', 'utf-8'][b[o + 10]] || 'utf-8').decode(b.subarray(o + 11, o + 10 + n)).split('\0')[0].trim(); if (s) t[k === 'TIT2' ? 'title' : 'artist'] = s.normalize('NFC'); }
+      o += 10 + n;
+    }
+    at = t.skip = end;
+  } else if (!/\.mp3$/i.test(t.file.name)) return;
+  b = await read(at, 8192);
+  for (let i = 0; i + 3 < b.length; i++) if (b[i] === 255 && (b[i + 1] & 224) === 224 && (b[i + 1] >> 3 & 3) !== 1 && (b[i + 1] >> 1 & 3) === 1 && (b[i + 2] >> 2 & 3) < 3) { t.rate = [44100, 48000, 32000][b[i + 2] >> 2 & 3] >> ({ 3: 0, 2: 1, 0: 2 })[b[i + 1] >> 3 & 3]; break; }
+}
+for (const k of ['files', 'folder']) $(k).onchange = e => { add([...e.target.files].sort((a, b) => (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, undefined, { numeric: true })), true); e.target.value = ''; };
+window.mana = {
+  add(items, start) { const fresh = items.map(t => ({ ...t, name: t.name.normalize('NFC') })); list.push(...fresh); if (start && fresh.length && (!cur || stopped)) playTrack(fresh[0]); },
+  meta(id, m) { for (const t of list) if (t.id === id) { Object.assign(t, m); if (m.title) t.name = (m.artist ? m.artist + ' - ' : '') + m.title; if (t === cur) announce(); } },
+  next: () => next(), prev, toggle, stop,
+};
+if (APP) { let last = ''; setInterval(() => { const k = list.map(t => t.id).join(); if (k !== last) say({ list: list.map(t => t.id) }); last = k; }, 1500); }
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('drop'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drop'); });
+addEventListener('drop', async e => {
+  e.preventDefault(); document.body.classList.remove('drop');
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean), plain = [...e.dataTransfer.files], out = [];
+  const walk = async n => {
+    if (n.isFile) return out.push(await new Promise((y, x) => n.file(y, x)));
+    const r = n.createReader(), all = []; for (let part; (part = await new Promise((y, x) => r.readEntries(y, x))).length;) all.push(...part);
+    for (const c of all.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))) await walk(c);
+  };
+  try { for (const n of entries) await walk(n); } catch { out.length = 0; }
+  add(out.length ? out : plain, true);
+});
+
+/* ---------- Hit areas: real buttons and sliders over the drawing ---------- */
+const wins = {}, buttons = [];
+for (const k of ['player', 'eq', 'pl']) { wins[k] = document.createElement('div'); wins[k].className = 'win'; ui.append(wins[k]); }
+const place = (el, x, y, w, h) => Object.assign(el.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+function button(win, x, y, w, h, label, act, on, bottom) {
+  const el = document.createElement('button'), b = { win, x, y, w, h, on, bottom, el }; el.className = 'hit'; el.type = 'button'; el.title = label; el.setAttribute('aria-label', label);
+  el.onpointerenter = () => { b.hover = true; }; el.onpointerleave = () => { b.hover = b.down = false; };
+  el.onpointerdown = () => { b.down = true; }; el.onpointerup = el.onpointercancel = () => { b.down = false; };
+  el.onclick = e => { e.stopPropagation(); act(el, b); }; wins[win].append(el); buttons.push(b); return b;
+}
+const flip = k => () => { S[k] = !S[k]; save(); layout(); };
+const compact = () => { S.showEq = S.showPl = !(S.showEq || S.showPl); save(); layout(); }, size = d => { S.z = clamp(S.z + d, 1, 4); save(); layout(); };
+button('player', 4, 4, 8, 8, 'Menu', (e, b) => menu(b, [...(APP ? [['Mode compact', compact], ['Plus grand', () => size(.5)], ['Plus petit', () => size(-.5)]] : []), ['Ouvrir des fichiers', () => pick('files')], ['Ouvrir un dossier', () => pick('folder')], ['Vider la liste', clear]]));
+button('player', 239, 2, 10, 10, APP ? 'Réduire' : 'Mode compact', () => APP ? say({ min: true }) : compact());
+button('player', 252, 2, 10, 10, 'Arrêter et fermer', () => { if (APP) return say({ quit: true }); stop(); window.close(); });
+button('player', 222, 32, 28, 28, 'Lecture aléatoire', () => { S.shuffle = !S.shuffle; past = []; save(); }, () => S.shuffle);
+button('player', 20, 85, 18, 19, 'Précédent', prev);
+button('player', 38, 85, 20, 19, 'Lecture', play, () => cur && !stopped && !audio.paused);
+button('player', 58, 85, 18, 19, 'Pause', pause, () => cur && !stopped && audio.paused);
+button('player', 77, 85, 18, 19, 'Stop', stop);
+button('player', 96, 85, 18, 19, 'Suivant', () => next());
+button('player', 130, 86, 15, 15, 'Ouvrir des fichiers', () => pick('files'));
+button('player', 215, 87, 14, 14, 'Égaliseur', flip('showEq'), () => S.showEq);
+button('player', 229, 87, 14, 14, 'Liste de lecture', flip('showPl'), () => S.showPl);
+const rep = button('player', 243, 87, 14, 14, 'Répétition : non, liste, piste', () => { S.repeat = (S.repeat + 1) % 3; save(); }, () => S.repeat);
+button('player', 22, 20, 78, 14, 'Temps écoulé ou restant', flip('left')).bare = true;
+button('player', 22, 38, 76, 19, 'Spectre ou oscilloscope', flip('scope')).bare = true;
+const PRESETS = { 'Plat': [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 'Basses': [7, 6, 5, 3, 1, 0, 0, 0, 0, 0], 'Aigus': [0, 0, 0, 0, 0, 2, 4, 6, 7, 7], 'Club': [0, 0, 2, 4, 4, 4, 2, 0, 0, 0], 'Dance': [6, 5, 1, 0, 0, -3, -4, -4, 0, 0], 'Rock': [5, 3, -3, -4, -2, 2, 5, 6, 6, 6], 'Pop': [-1, 3, 4, 5, 3, 0, -1, -1, -1, -1], 'Techno': [5, 4, 0, -3, -3, 0, 5, 6, 6, 5], 'Voix': [-3, -2, 0, 3, 5, 5, 3, 1, 0, -1] };
+const preset = v => { S.eq = [...v]; S.pre = -Math.max(0, ...v); S.eqOn = true; applyAudio(); };
+button('eq', 77, 18, 14, 14, 'Activer ou couper l’égaliseur', () => { S.eqOn = !S.eqOn; applyAudio(); }, () => S.eqOn);
+button('eq', 235, 17, 16, 16, 'Préréglages', (e, b) => menu(b, Object.entries(PRESETS).map(([n, v]) => [n, () => preset(v)])));
+button('eq', 239, 2, 10, 10, 'Remettre à plat', () => preset(PRESETS.Plat));
+button('eq', 252, 2, 10, 10, 'Fermer l’égaliseur', flip('showEq'));
+button('pl', 17, 27, 18, 15, 'Ajouter', (e, b) => menu(b, [['Des fichiers', () => pick('files')], ['Un dossier', () => pick('folder')]]), null, true);
+button('pl', 43, 27, 18, 15, 'Retirer la sélection', remove, null, true);
+button('pl', 69, 27, 18, 15, 'Tout sélectionner', () => { sel = sel.size === list.length ? new Set() : new Set(list.keys()); }, null, true);
+button('pl', 95, 27, 18, 15, 'Gérer la liste', (e, b) => menu(b, [['Mélanger', mix], ['Vider la liste', clear]]), null, true);
+button('pl', 239, 2, 10, 10, 'Trier', (e, b) => menu(b, [['Trier par titre', () => sort((a, c) => a.name.localeCompare(c.name, undefined, { numeric: true }))], ['Trier par durée', () => sort((a, c) => (a.dur || 0) - (c.dur || 0))], ['Inverser', () => { list.reverse(); sel.clear(); }]]));
+button('pl', 252, 2, 10, 10, 'Fermer la liste', flip('showPl'));
+function sort(f) { list.sort(f); sel.clear(); }
+function mix() { for (let i = list.length - 1; i > 0; i--) { const k = Math.floor(Math.random() * (i + 1)); [list[i], list[k]] = [list[k], list[i]]; } sel.clear(); }
+function clear() { stop(); list = []; cur = null; past = []; sel.clear(); scroll = 0; if (audio.src.startsWith('blob:')) URL.revokeObjectURL(audio.src); audio.removeAttribute('src'); audio.load(); announce(); }
+function remove() { if (sel.size === list.length) return clear(); list = list.filter((t, i) => !sel.has(i)); past = past.filter(t => list.includes(t)); sel.clear(); }
+
+function slider(win, x, y, w, h, tw, th, label, get, set, o = {}) {
+  const el = document.createElement('div'), s = { win, x, y, w, h, tw, th, get, el }, vert = h > w; el.className = 'hit'; el.tabIndex = 0; el.title = label;
+  for (const [k, v] of Object.entries({ role: 'slider', 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-orientation': vert ? 'vertical' : 'horizontal' })) el.setAttribute(k, v);
+  const at = e => { const r = el.getBoundingClientRect(), k = r.width / w; return vert ? 1 - clamp(((e.clientY - r.top) / k - th / 2) / (h - th), 0, 1) : clamp(((e.clientX - r.left) / k - tw / 2) / (w - tw), 0, 1); };
+  el.onpointerdown = e => { if (e.button) return; el.setPointerCapture(e.pointerId); s.down = true; set(at(e), false); };
+  el.onpointermove = e => { if (s.down) set(at(e), false); };
+  el.onpointerup = e => { if (s.down) { s.down = false; set(at(e), true); } }; el.onpointercancel = () => { s.down = false; seekDrag = null; };
+  el.onpointerenter = () => { s.hover = true; }; el.onpointerleave = () => { s.hover = false; };
+  el.onkeydown = e => { const d = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.key]; if (d) { e.preventDefault(); e.stopPropagation(); set(clamp(get() + d * (o.step || .05), 0, 1), true); } };
+  if (o.reset != null) el.ondblclick = () => set(o.reset, true);
+  if (o.wheel) el.onwheel = e => { e.preventDefault(); set(clamp(get() - Math.sign(e.deltaY) * .03, 0, 1), true); };
+  place(el, x, y, w, h); wins[win].append(el); return s;
+}
+const pos = () => cur && isFinite(audio.duration) && audio.duration ? audio.currentTime / audio.duration : 0;
+const sliders = {
+  seek: slider('player', 15, 64, 245, 11, 14, 11, 'Position', () => seekDrag ?? pos(), (v, end) => { if (!cur || !isFinite(audio.duration)) return; if (end) { audio.currentTime = v * audio.duration; seekDrag = null; } else seekDrag = v; }),
+  volume: slider('player', 168, 87, 44, 14, 8, 14, 'Volume', () => S.vol, v => { S.vol = v; applyAudio(); }, { wheel: true }),
+};
+const db = v => { const d = v * 24 - 12; return Math.abs(d) < .6 ? 0 : d; };
+const eqs = [slider('eq', 17, 44, 13, 56, 13, 9, 'Préampli', () => (S.pre + 12) / 24, v => { S.pre = db(v); applyAudio(); }, { reset: .5 }),
+  ...[85, 102, 120, 137, 155, 172, 189, 207, 224, 242].map((x, i) => slider('eq', x, 44, 13, 56, 13, 9, FREQ[i] < 1000 ? FREQ[i] + ' Hz' : FREQ[i] / 1000 + ' kHz', () => (S.eq[i] + 12) / 24, v => { S.eq[i] = db(v); applyAudio(); }, { reset: .5 }))];
+
+/* ---------- Playlist ---------- */
+const ROW = 11, rows = () => Math.floor((plH - 52) / ROW), maxScroll = () => Math.max(0, list.length - rows());
+const area = document.createElement('div'), bar = document.createElement('div'); area.className = bar.className = 'hit'; area.setAttribute('role', 'group'); area.setAttribute('aria-label', 'Liste de lecture'); wins.pl.append(area, bar);
+const reveal = i => { if (i < scroll) scroll = i; else if (i >= scroll + rows()) scroll = i - rows() + 1; };
+const zoom = () => ui.getBoundingClientRect().width / 275;
+const rowAt = e => { const i = scroll + Math.floor(((e.clientY - area.getBoundingClientRect().top) / zoom() - 1) / ROW); return i >= 0 && i < list.length ? i : -1; };
+area.onpointerdown = e => {
+  if (e.button) return; const i = rowAt(e); if (i < 0) { sel.clear(); return; }
+  if (e.shiftKey) { sel = new Set(); for (let k = Math.min(i, anchor); k <= Math.max(i, anchor); k++) sel.add(k); }
+  else if (e.metaKey || e.ctrlKey) { sel.has(i) ? sel.delete(i) : sel.add(i); anchor = i; } else { sel = new Set([i]); anchor = i; }
+};
+area.ondblclick = e => { const i = rowAt(e); if (i >= 0) { list[i].bad = false; playTrack(list[i]); } else if (!list.length) pick('files'); };
+let wheel = 0; wins.pl.onwheel = e => { e.preventDefault(); wheel += e.deltaY * (e.deltaMode ? 16 : 1); const n = Math.trunc(wheel / 16); wheel -= n * 16; scroll = clamp(scroll + n, 0, maxScroll()); };
+const drag = e => { const r = bar.getBoundingClientRect(), y = (e.clientY - r.top) / zoom(), h = plH - 50; scroll = Math.round(clamp((y - 17) / (h - 34), 0, 1) * maxScroll()); };
+bar.onpointerdown = e => { const y = (e.clientY - bar.getBoundingClientRect().top) / zoom(); if (y < 8) scroll = clamp(scroll - 1, 0, maxScroll()); else if (y > plH - 58) scroll = clamp(scroll + 1, 0, maxScroll()); else { bar.setPointerCapture(e.pointerId); bar.drag = true; drag(e); } };
+bar.onpointermove = e => { if (bar.drag) drag(e); }; bar.onpointerup = bar.onpointercancel = () => { bar.drag = false; };
+
+const grip = document.createElement('div'); grip.className = 'hit'; grip.style.cursor = 'ns-resize';
+if (APP) {
+  wins.pl.append(grip);
+  grip.onpointerdown = e => { grip.setPointerCapture(e.pointerId); grip.from = [e.screenY, plH, zoom()]; };
+  grip.onpointermove = e => { if (!grip.from) return; const [y, h, z] = grip.from; S.ph = clamp(Math.round(h + (e.screenY - y) / z), 120, 600); layout(); };
+  grip.onpointerup = grip.onpointercancel = () => { grip.from = null; save(); };
+  document.body.style.overflow = 'hidden';
+  document.addEventListener('mousedown', e => { if (!e.button && !e.target.closest('.hit, #menu')) say({ drag: true }); });
+}
+
+/* ---------- Menu and keyboard ---------- */
+const closeMenu = () => { const m = $('menu'); if (m) m.remove(); };
+function menu(b, items) {
+  const again = $('menu') && $('menu').owner === b; closeMenu(); if (again) return;
+  const m = document.createElement('div'); m.id = 'menu'; m.owner = b;
+  for (const [label, act] of items) { const el = document.createElement('button'); el.type = 'button'; el.textContent = label; el.onclick = e => { e.stopPropagation(); closeMenu(); act(); }; m.append(el); }
+  ui.append(m); const y = b.el.offsetTop + wins[b.win].offsetTop, below = y + b.h + 1;
+  m.style.left = clamp(b.x, 2, 273 - m.offsetWidth) + 'px'; m.style.top = Math.max(2, below + m.offsetHeight > total ? y - m.offsetHeight - 1 : below) + 'px'; m.firstChild.focus({ preventScroll: true });
+}
+document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu, button')) closeMenu(); });
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') return closeMenu();
+  const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
+  if (mod && k === 'o') { e.preventDefault(); return pick('files'); }
+  if (mod && k === 'a') { e.preventDefault(); sel = new Set(list.keys()); return; }
+  if (mod || e.altKey || $('menu')) return;
+  const jump = d => { if (cur && isFinite(audio.duration)) audio.currentTime = clamp(audio.currentTime + d, 0, audio.duration); };
+  const move = d => { if (!list.length) return; const i = clamp((sel.size ? anchor : -1) + d, 0, list.length - 1); sel = new Set([i]); anchor = i; reveal(i); };
+  const f = { ' ': toggle, arrowleft: () => jump(-5), arrowright: () => jump(5), arrowup: () => move(-1), arrowdown: () => move(1), enter: () => { if (sel.size) playTrack(list[anchor]); }, delete: remove, backspace: remove, n: () => next(), p: prev }[k];
+  if (!f || (k === 'enter' && e.target.tagName === 'BUTTON')) return;
+  e.preventDefault(); f();
+});
+addEventListener('keyup', e => { if (e.key === ' ') e.preventDefault(); }); // space always means play or pause
+
+/* ---------- Layout: whole physical pixels, playlist fills the height ---------- */
+let total = 464, eqY = 116, plY = 232;
+function layout() {
+  closeMenu();
+  const d = devicePixelRatio || 1, W = document.documentElement.clientWidth, H = innerHeight, fixed = 116 + (S.showEq ? 116 : 0), need = fixed + (S.showPl ? 150 : 0);
+  if (APP) { plH = S.ph; total = fixed + (S.showPl ? plH : 0); }
+  const z = APP ? Math.max(1, Math.min(S.z, Math.floor(screen.availHeight / total * d) / d)) : Math.max(1, Math.floor(Math.min(W / 275, H / need, 4) * d) / d);
+  eqY = 116; plY = fixed; if (!APP) plH = clamp(Math.floor(H / z) - fixed, 120, 600); total = fixed + (S.showPl ? plH : 0);
+  cv.width = 275; cv.height = total; app.style.width = 275 * z + 'px'; app.style.height = total * z + 'px';
+  app.style.left = Math.round((W - 275 * z) / 2 * d) / d + 'px'; app.style.margin = '0'; app.style.top = Math.max(0, Math.floor((H - total * z) / 2 * d) / d) + 'px';
+  if (APP) { app.style.left = app.style.top = '0'; say({ size: [275 * z, total * z] }); place(grip, 0, plH - 6, 275, 6); }
+  ui.style.transform = `scale(${z})`; ui.style.height = total + 'px';
+  wins.player.style.top = '0'; wins.eq.style.top = eqY + 'px'; wins.pl.style.top = plY + 'px'; wins.eq.hidden = !S.showEq; wins.pl.hidden = !S.showPl;
+  for (const b of buttons) { b.top = b.bottom ? plH - b.y : b.y; place(b.el, b.x, b.top, b.w, b.h); }
+  place(area, 14, 17, 242, plH - 50); place(bar, 256, 17, 9, plH - 50); scroll = clamp(scroll, 0, maxScroll());
+}
+addEventListener('resize', layout);
+
+/* ---------- Drawing ---------- */
+function sheetText(name, cw, ch, s, x, y) { for (const c of s.toUpperCase()) { const r = ROWS.findIndex(o => o.includes(c)); if (r >= 0 && c !== ' ' && c !== '\0') g.drawImage(img[name], ROWS[r].indexOf(c) * cw, r * ch, cw, ch, x, y, cw, ch); x += cw; } }
+const glyph = c => GLYPHS[c] || GLYPHS[c.normalize('NFD')[0]];
+g.font = '9px sans-serif'; const widths = {};
+const cw = c => { const q = glyph(c); return q ? q[0] : widths[c] ??= Math.ceil((g.font = '9px sans-serif', g.measureText(c).width)) + 1; };
+const width = s => { let w = 0; for (const c of s) w += cw(c); return w; };
+function text(s, x, y, color, x0 = -99, x1 = 999) {
+  g.fillStyle = color;
+  for (const c of s) {
+    const q = glyph(c), w = cw(c);
+    if (x + w > x0 && x < x1) { if (q) { for (let r = 1; r < q.length; r++) for (let b = 0, v = q[r]; v; b++, v >>= 1) if (v & 1) g.fillRect(x + b, y + r - 1, 1, 1); } else { g.font = '9px sans-serif'; g.textBaseline = 'alphabetic'; g.fillText(c, x, y + 8); } }
+    x += w;
+  }
+  return x;
+}
+function cut(s, w) { if (width(s) <= w) return s; let o = '', n = width('...'); for (const c of s) { n += cw(c); if (n > w) break; o += c; } return o.trimEnd() + '...'; }
+const clip = (x, y, w, h, f) => { g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip(); f(); g.restore(); };
+const time = s => { s = Math.max(0, Math.floor(s || 0)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+const short = s => { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, q = String(s % 60).padStart(2, '0'); return h ? h + ':' + String(m).padStart(2, '0') + ':' + q : m + ':' + q; };
+const BAND = ['44,101,116', '58,111,129', '72,121,143', '86,131,156', '99,140,170', '113,150,183', '127,160,197', '141,170,210', '152,178,214', '163,187,218', '174,196,222', '185,204,226', '196,212,229', '207,221,233', '218,230,237', '229,238,241'].map(c => `rgb(${c})`);
+const level = new Float32Array(19), peak = new Float32Array(19);
+function vis(dt) {
+  const X = 22, Y = 38, H = 19, live = ctx && !stopped && !audio.paused;
+  if (S.scope) {
+    if (ctx) analyser.getByteTimeDomainData(wave); let last = 9;
+    for (let i = 0; i < 76; i++) { const v = live ? clamp(Math.round(9 - (wave[i * 12] - 128) / 128 * 11), 0, 18) : 9, a = Math.min(v, i ? last : v), b = Math.max(v, i ? last : v); g.fillStyle = BAND[15 - Math.min(9, Math.abs(v - 9))]; g.fillRect(X + i, Y + a, 1, b - a + 1); last = v; }
+    return;
+  }
+  if (live) analyser.getByteFrequencyData(freq);
+  for (let i = 0; i < 19; i++) {
+    let v = 0;
+    if (live) { const hz = ctx.sampleRate / analyser.fftSize, a = Math.max(1, Math.floor(45 * 340 ** (i / 19) / hz)), b = Math.max(a + 1, Math.floor(45 * 340 ** ((i + 1) / 19) / hz)); for (let k = a; k < b && k < freq.length; k++) v = Math.max(v, freq[k]); v = clamp((v / 255 * (1 + i * .015) - .25) / .72, 0, 1) * H; }
+    level[i] = Math.max(v, level[i] - dt * 45); if (level[i] >= peak[i]) peak[i] = level[i]; else peak[i] = Math.max(0, peak[i] - dt * 9);
+    for (let j = 0; j < Math.round(level[i]); j++) { g.fillStyle = BAND[Math.min(j, 15)]; g.fillRect(X + i * 4, Y + H - 1 - j, 3, 1); }
+    if (peak[i] >= 1) { g.fillStyle = BAND[13]; g.fillRect(X + i * 4, Y + H - Math.round(peak[i]), 3, 1); }
+  }
+}
+function drawButtons(win, dy) {
+  const n = { player: 'player', eq: 'eq', pl: 'pl' }[win];
+  for (const b of buttons) {
+    if (b.win !== win || b.bare) continue; const on = b.on && b.on(), s = b.down ? 'down' : on ? 'on' : b.hover ? 'hover' : '';
+    if (b === rep && !b.down && S.repeat === 2) { g.drawImage(img['player-repeat-one'], b.x, b.y + dy); continue; }
+    if (s) g.drawImage(img[n + '-' + s], b.x, b.bottom ? 116 - b.y : b.y, b.w, b.h, b.x, b.top + dy, b.w, b.h);
+  }
+}
+function thumb(s, name, dy) {
+  const v = s.get(), vert = s.h > s.w; s.el.setAttribute('aria-valuenow', Math.round(v * 100));
+  g.drawImage(img[name + (s.down || s.hover ? '-down' : '')], s.x + (vert ? 0 : Math.round(v * (s.w - s.tw))), s.y + dy + (vert ? Math.round((1 - v) * (s.h - s.th)) : 0));
+}
+let tick = 0, tickFor = null, then = 0;
+function draw(now) {
+  requestAnimationFrame(draw); const dt = Math.min(.1, (now - then) / 1000); then = now;
+  const fr = calm.matches ? 0 : Math.floor(now / 90) % 8, flow = (n, w, h, x, y) => g.drawImage(img[n], 0, fr * h, w, h, x, y, w, h);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(img['player-bg'], 0, 0); flow('player-mana', 245, 103, 15, 10); vis(dt);
+  const dur = cur && isFinite(audio.duration) ? audio.duration : 0, t = seekDrag != null ? seekDrag * dur : cur ? audio.currentTime : 0;
+  if (!(cur && !stopped && audio.paused && now % 1200 > 800)) sheetText('font-time', 12, 14, S.left && dur ? '-' + time(dur - t) : time(t), 22, 20);
+  const name = cur && !loaded() && !stopped ? 'Chargement...' : cur ? `${list.indexOf(cur) + 1}. ${cur.name}${cur.dur ? ' (' + short(cur.dur) + ')' : ''}` : 'Mana Fountain', w = width(name);
+  if (tickFor !== cur) { tickFor = cur; tick = -40; }
+  clip(172, 18, 78, 14, () => { if (w <= 78) return text(name, 172, 18, '#c9d6e1'); tick += dt * 22; const gap = name + '  *  ', gw = width(gap); if (tick >= gw) tick -= gw; const x = 172 - Math.floor(Math.max(0, tick)); text(gap, x, 18, '#c9d6e1', 172, 250); text(gap, x + gw, 18, '#c9d6e1', 172, 250); });
+  if (cur && cur.dur) { const k = cur.kbps || Math.round((cur.file ? cur.file.size - (cur.skip || 0) : cur.size) * 8 / cur.dur / 1000), s = k > 999 ? Math.floor(k / 100) + 'H' : String(k); sheetText('font-small', 6, 8, s, 105 + Math.floor((19 - 6 * s.length) / 2), 47); }
+  if (cur && cur.rate) sheetText('font-small', 6, 8, String(Math.floor(cur.rate / 1000)).slice(0, 2), 155, 47);
+  if (cur) thumb(sliders.seek, 'seek-thumb', 0); thumb(sliders.volume, 'volume-thumb', 0); drawButtons('player', 0);
+  if (S.showEq) {
+    g.drawImage(img['eq-bg'], 0, eqY); flow('eq-mana', 229, 84, 21, eqY + 13);
+    let last = null; for (let i = 0; i < 124; i++) { const p = i / 123 * 9, k = Math.min(8, Math.floor(p)), f = (1 - Math.cos((p - k) * Math.PI)) / 2, v = S.eqOn ? S.eq[k] * (1 - f) + S.eq[k + 1] * f : 0, y = Math.round(7.5 - v / 12 * 7.5), a = Math.min(y, last ?? y), b = Math.max(y, last ?? y); g.fillStyle = y < 5 ? '#e5eef1' : y < 11 ? '#8daad2' : '#438490'; g.fillRect(97 + i, eqY + 16 + a, 1, Math.max(1, b - a)); last = y; }
+    eqs.forEach(s => thumb(s, 'eq-thumb', eqY)); drawButtons('eq', eqY);
+  }
+  if (S.showPl) drawList(flow);
+}
+function drawList(flow) {
+  const y0 = plY, h = plH - 50, n = rows(); scroll = clamp(scroll, 0, maxScroll());
+  g.drawImage(img['pl-bg'], 0, 0, 275, 43, 0, y0, 275, 43); for (let y = 43; y < plH - 73; y += 4) g.drawImage(img['pl-middle'], 0, y0 + y);
+  g.drawImage(img['pl-bg'], 0, 43, 275, 73, 0, y0 + plH - 73, 275, 73); flow('pl-top-mana', 171, 5, 52, y0 + 3); flow('pl-bottom-mana', 136, 8, 15, y0 + plH - 24);
+  g.fillStyle = '#091720'; g.fillRect(14, y0 + 17, 251, h);
+  if (!list.length) ['Dépose ta musique ici', 'ou double-clique pour ouvrir'].forEach((s, i) => text(s, Math.round(135 - width(s) / 2), y0 + 17 + Math.floor(h / 2) - 12 + i * 13, i ? '#6997b4' : '#c9d6e1'));
+  for (let r = 0; r < n && scroll + r < list.length; r++) {
+    const i = scroll + r, t = list[i], y = y0 + 18 + r * ROW, d = t.bad ? 'illisible' : t.dur ? short(t.dur) : '', dw = width(d), color = t.bad ? '#5a647d' : t === cur ? '#fcfefd' : sel.has(i) ? '#e5eef1' : '#6997b4';
+    if (sel.has(i)) { g.fillStyle = '#2b3c67'; g.fillRect(14, y, 242, ROW); }
+    text(cut(`${i + 1}. ${t.name}`, 230 - dw), 17, y + 1, color); text(d, 253 - dw, y + 1, color);
+  }
+  for (let y = 0; y < h; y += 8) g.drawImage(img['scroll-back'], 0, 0, 9, Math.min(8, h - y), 256, y0 + 17 + y, 9, Math.min(8, h - y));
+  g.drawImage(img['scroll-up'], 256, y0 + 17); g.drawImage(img['scroll-down'], 256, y0 + 17 + h - 8);
+  if (maxScroll()) g.drawImage(img[bar.drag ? 'scroll-thumb-down' : 'scroll-thumb'], 256, y0 + 25 + Math.round(scroll / maxScroll() * (h - 34)));
+  const sum = list.reduce((a, t) => a + (t.dur || 0), 0); sheetText('font-small', 6, 8, (cur ? short(audio.currentTime || 0) + '/' : '') + short(sum), 162, y0 + plH - 22); drawButtons('pl', y0);
+}
+Promise.all(Object.entries(ART).map(([k, src]) => new Promise((y, x) => { const i = img[k] = new Image(); i.onload = y; i.onerror = x; i.src = src; }))).then(() => { layout(); requestAnimationFrame(draw); });
+</script>
+</body>
+</html>
