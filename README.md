@@ -2,6 +2,10 @@
 
 A native Mac audio player wearing the [Mana Fountain](https://github.com/elisalien/mana-fountain-winamp) Winamp skin. `dist/Mana Fountain.html` is the same player as a single file for any browser, limited to the formats that browser supports.
 
+![Animated preview of the player and equalizer](dist/preview.gif)
+
+*Preview of the skin, player and equalizer. The playlist opens below.*
+
 ## Formats
 
 WebKit plays MP3, AAC, M4A, ALAC, FLAC, WAV and AIFF. Bundled decoders handle the rest: OGG, Opus, WMA, APE, WavPack, TTA, Musepack, DSD, DTS, AC3, the sound of video files, tracker modules (MOD, XM, IT, S3M) and console music (NSF, SPC, GBS, VGM; first track, 3 minutes at most). MIDI and DRM-protected files are not supported.
